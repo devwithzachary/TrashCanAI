@@ -27,10 +27,30 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-DEFAULT_HOST = os.environ.get("TRASH_AI_HOST") or os.environ.get("MACPRO_IP") or "127.0.0.1"
-DEFAULT_PORT = int(os.environ.get("TRASH_AI_PORT") or "8080")
-SSH_TARGET = os.environ.get("TRASH_AI_SSH_TARGET", "").strip()
-SSH_KEY = os.environ.get("TRASH_AI_SSH_KEY", "").strip()
+CONFIG_PATH = Path.home() / ".config" / "trash-ai" / "config.json"
+
+
+def load_user_config() -> dict[str, Any]:
+    """Load saved ~/.config/trash-ai/config.json if present."""
+    if CONFIG_PATH.is_file():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+_USER_CFG = load_user_config()
+DEFAULT_HOST = (
+    os.environ.get("TRASH_AI_HOST")
+    or os.environ.get("MACPRO_IP")
+    or str(_USER_CFG.get("host") or "127.0.0.1")
+)
+DEFAULT_PORT = int(os.environ.get("TRASH_AI_PORT") or _USER_CFG.get("port") or 8080)
+SSH_TARGET = (os.environ.get("TRASH_AI_SSH_TARGET") or str(_USER_CFG.get("ssh_target") or "")).strip()
+SSH_KEY = (os.environ.get("TRASH_AI_SSH_KEY") or str(_USER_CFG.get("ssh_key") or "")).strip()
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PRESETS_LOCAL = REPO_ROOT / "scripts" / "trashcan-models.ini"
 MAX_FILE_CHARS = 10000
@@ -72,12 +92,76 @@ MODEL_PROFILES: dict[str, dict[str, str]] = {
         "speed": "1.75s ViT encoding (~7.8s total)",
         "role": "Accessibility HTML alt-text & image inspection",
     },
+    "trash-moe-gemma": {
+        "label": "Gemma 4 26B-A4B MoE (Q4_K_M)",
+        "hardware": "64 GB ECC RAM Pure CPU (or --n-cpu-moe)",
+        "speed": "Part 2 MoE target (~13 tok/s sim)",
+        "role": "Fast large-knowledge MoE reasoning in 64 GB RAM",
+    },
+    "trash-moe-qwen": {
+        "label": "Qwen 3.6 35B-A3B MoE (Q4_K_M)",
+        "hardware": "64 GB ECC RAM Pure CPU (or --n-cpu-moe)",
+        "speed": "Part 2 MoE target (~12 tok/s sim)",
+        "role": "High-capacity MoE coding & agentic workflows",
+    },
+    "trash-qwen35-fast": {
+        "label": "Qwen 3.5 2B (Q4_K_M)",
+        "hardware": "Dual FirePro D500 (split-mode tensor)",
+        "speed": "Part 2 Tensor-Split target",
+        "role": "Modern compact autocomplete & fast local tasks",
+    },
+    "trash-qwen35-code": {
+        "label": "Qwen 3.5 4B (Q4_K_M)",
+        "hardware": "Dual FirePro D500 (split-mode tensor)",
+        "speed": "Part 2 Tensor-Split target",
+        "role": "Modern daily coding & local spellcheck",
+    },
+    "trash-gemma4-e2b": {
+        "label": "Gemma 4 E2B (Q4_K_M)",
+        "hardware": "Dual FirePro D500 (split-mode tensor)",
+        "speed": "Part 2 Dense/Vision target",
+        "role": "Compact Gemma 4 coding & vision testing",
+    },
+    "trash-gemma4-e4b": {
+        "label": "Gemma 4 E4B (Q4_K_M)",
+        "hardware": "Dual FirePro D500 (split-mode tensor)",
+        "speed": "339.0 pp / 13.28 tg tok/s",
+        "role": "Mid-size Gemma 4 coding & vision testing",
+    },
+    "trash-qwen35-9b": {
+        "label": "Qwen 3.5 9B (Q4_K_M)",
+        "hardware": "Dual FirePro D500 100% VRAM (tensor split)",
+        "speed": "112.7 pp / 14.51 tg tok/s",
+        "role": "High-accuracy local coding inside 6 GB VRAM",
+    },
+    "trash-maple": {
+        "label": "Maple Preview 20B (TQ1_0)",
+        "hardware": "Dual FirePro D500 (tensor) or Xeon CPU",
+        "speed": "343.7 pp / 27.39 tg tok/s",
+        "role": "Ultra-fast 20B ternary generation",
+    },
 }
+
+
+def normalize_host_port(host: str, port: int) -> tuple[str, int]:
+    """Sanitize TRASH_AI_HOST values such as 'http://192.168.1.50:8080/'."""
+    clean = host.strip()
+    for prefix in ("http://", "https://"):
+        if clean.lower().startswith(prefix):
+            clean = clean[len(prefix) :]
+    clean = clean.split("/", 1)[0]
+    if ":" in clean and not clean.startswith("["):
+        h_part, p_part = clean.rsplit(":", 1)
+        if p_part.isdigit():
+            clean = h_part
+            port = int(p_part)
+    return clean or "127.0.0.1", port
 
 
 def base_url(host: str, port: int) -> str:
     """Build the Mac Pro llama-server base URL."""
-    return f"http://{host}:{port}"
+    clean_host, clean_port = normalize_host_port(host, port)
+    return f"http://{clean_host}:{clean_port}"
 
 
 def fetch_json(url: str, timeout: float = 2.0) -> dict[str, Any]:
@@ -88,12 +172,22 @@ def fetch_json(url: str, timeout: float = 2.0) -> dict[str, Any]:
 
 
 def start_macpro_router(host: str, port: int) -> None:
-    """Optionally auto-start the router over SSH when TRASH_AI_SSH_TARGET is set."""
+    """Auto-start ~/serve.sh locally or over SSH when TRASH_AI_SSH_TARGET is set."""
+    clean_host, clean_port = normalize_host_port(host, port)
+    local_serve = Path.home() / "serve.sh"
+    if clean_host in ("127.0.0.1", "localhost") and local_serve.is_file():
+        sys.stderr.write(f"[*] Starting local TrashCanAI router ({local_serve} --daemon) on port {clean_port}...\n")
+        sys.stderr.flush()
+        env = os.environ.copy()
+        env["PORT"] = str(clean_port)
+        subprocess.run([str(local_serve), "--daemon"], env=env, check=True)
+        return
+
     if not SSH_TARGET:
         raise RuntimeError(
             f"Mac Pro router at {base_url(host, port)} is unreachable. "
-            f"Start it on your Mac Pro with '~/serve.sh' (or set TRASH_AI_HOST=<ip> "
-            f"and optionally TRASH_AI_SSH_TARGET=user@<ip> for SSH auto-start)."
+            f"Start it on your Mac Pro with '~/serve.sh --daemon' (or save your IP once with "
+            f"'trash-ai config --host <ip> --ssh user@<ip>')."
         )
 
     sys.stderr.write(f"[*] Starting TrashCanAI router via SSH ({SSH_TARGET}) on port {port}...\n")
@@ -192,19 +286,31 @@ def resolve_text_input(
     raise ValueError("No input text provided. Pass text arguments, --file, --selection, or pipe stdin.")
 
 
-def select_tier_model(args: argparse.Namespace, default_model: str) -> str:
-    """Pick the requested Mac Pro optimized preset while defaulting to task best."""
+def select_tier_model(args: argparse.Namespace, default_model: str) -> tuple[str, bool]:
+    """Pick the requested Mac Pro optimized preset and whether user explicitly chose one."""
     if getattr(args, "fast", False):
-        return "trash-fast"
+        return "trash-fast", True
     if getattr(args, "social", False):
-        return "trash-social"
+        return "trash-social", True
     if getattr(args, "coder7b", False):
-        return "trash-code"
+        return "trash-code", True
     if getattr(args, "deep", False):
-        return "trash-deep"
+        return "trash-deep", True
     if getattr(args, "heavy", False):
-        return "trash-heavy"
-    return default_model
+        return "trash-heavy", True
+    if getattr(args, "moe_gemma", False):
+        return "trash-moe-gemma", True
+    if getattr(args, "moe_qwen", False):
+        return "trash-moe-qwen", True
+    if getattr(args, "qwen35", False):
+        return "trash-qwen35-code", True
+    if getattr(args, "qwen35_9b", False):
+        return "trash-qwen35-9b", True
+    if getattr(args, "gemma4", False):
+        return "trash-gemma4-e4b", True
+    if getattr(args, "maple", False):
+        return "trash-maple", True
+    return default_model, False
 
 
 def print_banner(host: str, port: int, model: str, quiet: bool) -> None:
@@ -218,6 +324,20 @@ def print_banner(host: str, port: int, model: str, quiet: bool) -> None:
     sys.stderr.flush()
 
 
+FALLBACK_ORDER = [
+    "trash-qwen35-code",
+    "trash-qwen35-9b",
+    "trash-gemma4-e4b",
+    "trash-code",
+    "trash-moe-qwen",
+    "trash-moe-gemma",
+    "trash-maple",
+    "trash-qwen35-fast",
+    "trash-social",
+    "trash-fast",
+]
+
+
 def stream_chat(
     host: str,
     port: int,
@@ -227,12 +347,28 @@ def stream_chat(
     max_tokens: int = 1024,
     quiet: bool = False,
     wrap_html_src: str | None = None,
+    disable_thinking: bool = False,
+    explicit_tier: bool = False,
 ) -> str:
     """Stream a chat completion from the Mac Pro router and report generation timings."""
-    ensure_router(host, port)
+    models_info = ensure_router(host, port)
+    loaded_ids = [m.get("id", "") for m in models_info.get("data", []) if m.get("id")]
+    if loaded_ids and model not in loaded_ids:
+        if not explicit_tier:
+            chosen = next((cand for cand in FALLBACK_ORDER if cand in loaded_ids), loaded_ids[0])
+            if not quiet:
+                sys.stderr.write(f"[*] Preset '{model}' not downloaded; using '{chosen}' instead.\n")
+                sys.stderr.flush()
+            model = chosen
+        else:
+            raise RuntimeError(
+                f"Preset '{model}' is not available on {base_url(host, port)}. "
+                f"Loaded models: {', '.join(loaded_ids)}. "
+                f"Ensure llama-server is running via '~/serve.sh' and that the model file exists."
+            )
     print_banner(host, port, model, quiet)
 
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
@@ -240,6 +376,8 @@ def stream_chat(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if disable_thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     req = urllib.request.Request(
         f"{base_url(host, port)}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -249,6 +387,7 @@ def stream_chat(
     t0 = time.perf_counter()
     first_token_time: float | None = None
     chunks: list[str] = []
+    reasoning_chars = 0
     timings: dict[str, Any] = {}
 
     if wrap_html_src is not None:
@@ -270,6 +409,9 @@ def stream_chat(
                 choices = obj.get("choices") or []
                 if choices:
                     delta = choices[0].get("delta") or {}
+                    rtok = delta.get("reasoning_content")
+                    if rtok:
+                        reasoning_chars += len(rtok)
                     tok = delta.get("content")
                     if tok:
                         is_first = first_token_time is None
@@ -286,13 +428,26 @@ def stream_chat(
                         sys.stdout.flush()
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Mac Pro server returned HTTP {exc.code}: {body}") from exc
+        hint = ""
+        if exc.code == 400:
+            hint = (
+                " | Tip: HTTP 400 usually means TRASH_AI_HOST points to a single-model server, "
+                "a missing preset in ~/.trashcan-models.ini, or an input exceeding ctx-size (4096)."
+            )
+        raise RuntimeError(f"Mac Pro server at {base_url(host, port)} returned HTTP {exc.code}: {body}{hint}") from exc
 
     if wrap_html_src is not None:
         sys.stdout.write('">')
     if not chunks or not chunks[-1].endswith("\n"):
         sys.stdout.write("\n")
     sys.stdout.flush()
+
+    if not chunks and reasoning_chars > 0:
+        sys.stderr.write(
+            "[!] Warning: Model spent all generated tokens in thinking/reasoning mode and produced no visible reply. "
+            "Pass --no-think or set 'reasoning-budget = 0' in ~/.trashcan-models.ini.\n"
+        )
+        sys.stderr.flush()
 
     elapsed = time.perf_counter() - t0
     if not quiet:
@@ -314,7 +469,7 @@ def stream_chat(
 def cmd_spellcheck(args: argparse.Namespace) -> int:
     """Fix spelling, typos, homophones, grammar, and punctuation cleanly."""
     text = resolve_text_input(args.text, args.file, args.selection, args.lines)
-    model = select_tier_model(args, default_model="trash-social")
+    model, explicit = select_tier_model(args, default_model="trash-social")
     system = (
         "You are a careful proofreader. Fix spelling, typos, split or merged words, "
         "punctuation, grammar, and wrong sound-alike words based on context. "
@@ -336,6 +491,8 @@ def cmd_spellcheck(args: argparse.Namespace) -> int:
         temperature=0.1,
         max_tokens=1024,
         quiet=args.quiet,
+        disable_thinking=True,
+        explicit_tier=explicit,
     )
     return 0
 
@@ -343,7 +500,7 @@ def cmd_spellcheck(args: argparse.Namespace) -> int:
 def cmd_hashtag(args: argparse.Namespace) -> int:
     """Generate concise social/community hashtags and optional caption."""
     topic = resolve_text_input(args.topic, args.file, None)
-    model = select_tier_model(args, default_model="trash-social")
+    model, explicit = select_tier_model(args, default_model="trash-social")
     caption_note = (
         "First write 1 short punchy hook sentence, then on a new line write the hashtags."
         if args.caption
@@ -362,13 +519,15 @@ def cmd_hashtag(args: argparse.Namespace) -> int:
         temperature=0.3,
         max_tokens=256,
         quiet=args.quiet,
+        disable_thinking=True,
+        explicit_tier=explicit,
     )
     return 0
 
 
 def cmd_code(args: argparse.Namespace) -> int:
     """Run coding help, review, refactoring, or Jetpack Compose generation."""
-    model = select_tier_model(args, default_model="trash-code")
+    model, explicit = select_tier_model(args, default_model="trash-code")
     prompt_text = " ".join(args.prompt).strip()
     selection_text = (args.selection or "").strip()
     file_text, span_label = ("", None)
@@ -409,7 +568,117 @@ def cmd_code(args: argparse.Namespace) -> int:
         temperature=0.2,
         max_tokens=1536,
         quiet=args.quiet,
+        disable_thinking=getattr(args, "no_think", False),
+        explicit_tier=explicit,
     )
+    return 0
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    """General-purpose local Q&A prompt."""
+    prompt = resolve_text_input(args.prompt, args.file, None)
+    model, explicit = select_tier_model(args, default_model="trash-qwen35-code")
+    stream_chat(
+        args.host,
+        args.port,
+        model,
+        [{"role": "user", "content": prompt}],
+        temperature=0.3,
+        max_tokens=1536,
+        quiet=args.quiet,
+        disable_thinking=getattr(args, "no_think", False),
+        explicit_tier=explicit,
+    )
+    return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """View, save, or clear ~/.config/trash-ai/config.json."""
+    if args.clear:
+        if CONFIG_PATH.exists():
+            CONFIG_PATH.unlink()
+        print(f"[✓] Cleared {CONFIG_PATH}")
+        return 0
+
+    cfg = load_user_config()
+    changed = False
+    if args.set_host is not None:
+        clean_h, clean_p = normalize_host_port(args.set_host, int(cfg.get("port") or 8080))
+        cfg["host"] = clean_h
+        cfg["port"] = clean_p
+        changed = True
+    if args.set_port is not None:
+        cfg["port"] = args.set_port
+        changed = True
+    if args.ssh is not None:
+        cfg["ssh_target"] = args.ssh.strip()
+        changed = True
+    if args.ssh_key is not None:
+        cfg["ssh_key"] = args.ssh_key.strip()
+        changed = True
+
+    if changed:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        print(f"[✓] Saved config to {CONFIG_PATH}")
+    else:
+        print(f"Config file: {CONFIG_PATH} ({'exists' if CONFIG_PATH.exists() else 'not created yet'})")
+    print(json.dumps({
+        "host": cfg.get("host", DEFAULT_HOST),
+        "port": cfg.get("port", DEFAULT_PORT),
+        "ssh_target": cfg.get("ssh_target", SSH_TARGET),
+        "ssh_key": cfg.get("ssh_key", SSH_KEY),
+    }, indent=2))
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Check router reachability, loaded presets, and local Mac Pro hardware health."""
+    url = base_url(args.host, args.port)
+    print(f"TrashCanAI Doctor -> {url}")
+    print("-" * 72)
+    try:
+        info = fetch_json(f"{url}/v1/models", timeout=3.0)
+        models = info.get("data", [])
+        print(f"  [✓] Router reachable ({len(models)} presets available)")
+        for m in models:
+            st = m.get("status", {}).get("value", "unknown")
+            print(f"      - {m.get('id')} [{st}]")
+    except Exception as exc:
+        print(f"  [!] Router unreachable: {exc}")
+        print("      Tip: Start with '~/serve.sh --daemon' on the Mac Pro, or run 'trash-ai config --host <ip>'.")
+
+    # Local Mac Pro hardware checks (only meaningful when run directly on the Mac Pro)
+    fan_path = Path("/sys/devices/platform/applesmc.768/fan1_min")
+    thp_path = Path("/sys/kernel/mm/transparent_hugepage/enabled")
+    llama_bin = Path.home() / "llama.cpp" / "build" / "bin" / "llama-server"
+    models_dir = Path.home() / "models"
+
+    if fan_path.exists() or llama_bin.exists():
+        print("-" * 72)
+        print("Local Mac Pro Hardware Checks:")
+        if llama_bin.exists():
+            print(f"  [✓] llama-server binary: {llama_bin}")
+        else:
+            print(f"  [!] Missing {llama_bin} (run ./scripts/restore-trashcan.sh)")
+        if fan_path.exists():
+            print(f"  [✓] applesmc fan1_min: {fan_path.read_text().strip()} RPM")
+        if thp_path.exists():
+            print(f"  [✓] Transparent Huge Pages: {thp_path.read_text().strip()}")
+        if models_dir.is_dir():
+            ggufs = sorted(models_dir.glob("*.gguf"))
+            print(f"  [✓] Downloaded GGUFs in {models_dir}: {len(ggufs)} files")
+        try:
+            vk = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=5)
+            devs = [l.strip() for l in vk.stdout.splitlines() if "deviceName" in l]
+            if devs:
+                print(f"  [✓] Vulkan GPUs ({len(devs)}):")
+                for d in devs:
+                    print(f"      {d}")
+            else:
+                print("  [!] vulkaninfo returned no GPUs (check amdgpu kernel flags)")
+        except FileNotFoundError:
+            pass
     return 0
 
 
@@ -487,6 +756,13 @@ def add_tier_flags(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--7b", dest="coder7b", action="store_true", help="Use trash-code (7B Dual-GPU, 13.0 tok/s)")
     group.add_argument("--deep", action="store_true", help="Use trash-deep (14B Hybrid 24L, 6.4 tok/s)")
     group.add_argument("--heavy", action="store_true", help="Use trash-heavy (32B 64GB RAM CPU, 2.5 tok/s)")
+    group.add_argument("--moe-gemma", action="store_true", help="Use trash-moe-gemma (Gemma 4 26B-A4B MoE)")
+    group.add_argument("--moe-qwen", action="store_true", help="Use trash-moe-qwen (Qwen 3.6 35B-A3B MoE)")
+    group.add_argument("--qwen35", action="store_true", help="Use trash-qwen35-code (Qwen 3.5 4B tensor-split)")
+    group.add_argument("--9b", dest="qwen35_9b", action="store_true", help="Use trash-qwen35-9b (Qwen 3.5 9B 100%% VRAM)")
+    group.add_argument("--gemma4", action="store_true", help="Use trash-gemma4-e4b (Gemma 4 E4B tensor-split)")
+    group.add_argument("--maple", action="store_true", help="Use trash-maple (Maple Preview 20B ternary)")
+    parser.add_argument("--no-think", action="store_true", help="Disable reasoning/thinking tokens (chat_template_kwargs)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -530,6 +806,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_tier_flags(p_code)
     p_code.set_defaults(func=cmd_code)
 
+    p_ask = sub.add_parser("ask", aliases=["chat"], parents=[common], help="Ask a general-purpose question")
+    p_ask.add_argument("prompt", nargs="*", help="Prompt text (or omit to read --file / stdin)")
+    p_ask.add_argument("-f", "--file", help="Read prompt from file")
+    add_tier_flags(p_ask)
+    p_ask.set_defaults(func=cmd_ask)
+
     p_vis = sub.add_parser("alt-text", aliases=["vision"], parents=[common], help="Generate HTML alt-text via Moondream2")
     p_vis.add_argument("image", help="Path to local image file")
     p_vis.add_argument("-p", "--prompt", help="Custom vision prompt")
@@ -541,6 +823,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_models = sub.add_parser("models", parents=[common], help="List Mac Pro optimized presets & speeds")
     p_models.set_defaults(func=cmd_models)
+
+    p_cfg = sub.add_parser("config", parents=[common], help="Save default host/port/SSH target to ~/.config/trash-ai/config.json")
+    p_cfg.add_argument("--host", dest="set_host", help="Default Mac Pro IP or hostname")
+    p_cfg.add_argument("--port", dest="set_port", type=int, help="Default router port")
+    p_cfg.add_argument("--ssh", help="Optional SSH user@host for remote auto-start")
+    p_cfg.add_argument("--ssh-key", help="Optional SSH private key path")
+    p_cfg.add_argument("--clear", action="store_true", help="Remove saved config file")
+    p_cfg.set_defaults(func=cmd_config)
+
+    p_doc = sub.add_parser("doctor", parents=[common], help="Diagnose router connectivity and local Mac Pro setup")
+    p_doc.set_defaults(func=cmd_doctor)
 
     return parser
 

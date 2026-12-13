@@ -17,11 +17,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LLAMA_REPO_URL="${LLAMA_REPO_URL:-https://github.com/ggerganov/llama.cpp.git}"
 PINNED_LLAMA_COMMIT="0f35d6d7b"
 
-MODEL_MODE="prompt"     # prompt | all | core | skip
+MODEL_MODE="prompt"     # prompt | all | core | moe | part2 | skip
 PIN_LLAMA=0
 ENABLE_SERVER_SERVICE=0
 ASSUME_YES=0
 NEEDS_REBOOT=0
+FAN_MIN_RPM="${FAN_MIN_RPM:-1500}"
 
 usage() {
     cat <<EOF
@@ -31,10 +32,13 @@ Sets up a fresh Ubuntu install on a 2013 Mac Pro (MacPro6,1) with amdgpu Vulkan,
 Ivy Bridge llama.cpp, performance tuning, trash-top, trash-ai, and GGUF models.
 
 Options:
-  --all-models              Download all 7 GGUF models (~39 GB) non-interactively
+  --all-models              Download all 7 Part 1 GGUF models (~39 GB) non-interactively
   --core-models             Download core daily + vision models (~12 GB)
+  --moe-models              Download Part 2 MoE models (Gemma 4 26B-A4B + Qwen 3.6 35B-A3B)
+  --part2-models            Download all Part 2 models (MoE + Qwen 3.5 + Gemma 4 E2B/E4B)
   --skip-models             Skip model downloads (useful if copying from backup)
-  --pin-llama               Check out verified llama.cpp commit (${PINNED_LLAMA_COMMIT})
+  --fan-rpm <rpm>           Set applesmc fan1_min floor (default: ${FAN_MIN_RPM} RPM)
+  --pin-llama               Check out verified Part 1 llama.cpp commit (${PINNED_LLAMA_COMMIT})
   --enable-server-service   Install/enable systemd unit to start port 8080 router on boot
   -y, --yes                 Run non-interactively without confirmation prompts
   -h, --help                Show this help message
@@ -46,7 +50,13 @@ parse_args() {
         case "$1" in
             --all-models) MODEL_MODE="all" ;;
             --core-models) MODEL_MODE="core" ;;
+            --moe-models) MODEL_MODE="moe" ;;
+            --part2-models) MODEL_MODE="part2" ;;
             --skip-models) MODEL_MODE="skip" ;;
+            --fan-rpm)
+                shift
+                FAN_MIN_RPM="${1:?Missing RPM value for --fan-rpm}"
+                ;;
             --pin-llama) PIN_LLAMA=1 ;;
             --enable-server-service) ENABLE_SERVER_SERVICE=1 ;;
             -y|--yes) ASSUME_YES=1 ;;
@@ -180,21 +190,21 @@ install_packages() {
 }
 
 install_performance_service() {
-    echo "[+] Installing TrashCanAI performance tuning service (governor, DPM high, THP always, fan floor)..."
-    sudo tee /usr/local/bin/trashcan-set-perf >/dev/null <<'EOF'
+    echo "[+] Installing TrashCanAI performance tuning service (governor, DPM high, THP always, fan floor ${FAN_MIN_RPM} RPM)..."
+    sudo tee /usr/local/bin/trashcan-set-perf >/dev/null <<EOF
 #!/usr/bin/env bash
 for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-    [ -e "$g" ] && echo performance > "$g" 2>/dev/null || true
+    [ -e "\$g" ] && echo performance > "\$g" 2>/dev/null || true
 done
 for card in /sys/class/drm/card[0-9]; do
-    [ -f "$card/device/vendor" ] || continue
-    if [ "$(cat "$card/device/vendor" 2>/dev/null)" = "0x1002" ] && [ -f "$card/device/power_dpm_force_performance_level" ]; then
-        echo high > "$card/device/power_dpm_force_performance_level" 2>/dev/null || true
+    [ -f "\$card/device/vendor" ] || continue
+    if [ "\$(cat "\$card/device/vendor" 2>/dev/null)" = "0x1002" ] && [ -f "\$card/device/power_dpm_force_performance_level" ]; then
+        echo high > "\$card/device/power_dpm_force_performance_level" 2>/dev/null || true
     fi
 done
 echo always > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
 echo always > /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || true
-[ -f /sys/devices/platform/applesmc.768/fan1_min ] && echo 1300 > /sys/devices/platform/applesmc.768/fan1_min 2>/dev/null || true
+[ -f /sys/devices/platform/applesmc.768/fan1_min ] && echo "${FAN_MIN_RPM}" > /sys/devices/platform/applesmc.768/fan1_min 2>/dev/null || true
 EOF
     sudo chmod 755 /usr/local/bin/trashcan-set-perf
 
@@ -235,6 +245,7 @@ build_llama_cpp() {
 
     local cmake_args=(
         -DGGML_VULKAN=ON
+        -DGGML_LTO=ON
         -DCMAKE_BUILD_TYPE=Release
     )
     if [ "${HAS_AVX2}" -eq 0 ]; then
@@ -303,6 +314,12 @@ download_models() {
         core)
             "${SCRIPT_DIR}/download-models.sh" --core
             ;;
+        moe)
+            "${SCRIPT_DIR}/download-models.sh" --moe
+            ;;
+        part2)
+            "${SCRIPT_DIR}/download-models.sh" --part2
+            ;;
         skip)
             echo "[+] Skipping model downloads (--skip-models)."
             ;;
@@ -333,9 +350,11 @@ print_summary() {
     "${HOME}/llama.cpp/build/bin/llama-server" --version 2>&1 | head -n 3 || true
     echo ""
     echo "Daily commands:"
-    echo "  Start OpenAI router:   ~/serve.sh"
+    echo "  Start router (daemon): ~/serve.sh --daemon"
+    echo "  Router status / stop:  ~/serve.sh --status  |  ~/serve.sh --stop"
     echo "  Live power/GPU HUD:    sudo trash-top"
-    echo "  Local/LAN CLI test:    TRASH_AI_HOST=<macpro-ip> trash-ai status"
+    echo "  Health check:          trash-ai doctor"
+    echo "  From your laptop:      trash-ai config --host <macpro-ip> && trash-ai ask \"Hello!\""
     echo "======================================================================"
 }
 

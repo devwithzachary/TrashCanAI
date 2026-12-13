@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import socket
 import struct
 import subprocess
 import sys
@@ -818,8 +819,8 @@ def render_dashboard(power_monitor=None):
     if not panels:
         idle_t = Text.from_markup(
             "[dim]No active llama.cpp process currently running.[/dim]\n"
-            "[bold white]Start server:[/] [cyan]~/serve.sh[/]\n"
-            "[bold white]Run bench:[/]    [cyan]~/llama.cpp/build/bin/llama-bench -m ~/models/... -ngl 99 -sm layer -ts 1/1[/]"
+            "[bold white]Start server:[/] [cyan]~/serve.sh ~/models/qwen2.5-coder-1.5b-instruct-q8_0.gguf[/]\n"
+            "[bold white]Run bench:[/]    [cyan]~/llama.cpp/build/bin/llama-bench -m ~/models/... -ngl 99 -sm layer -ts 1,1[/]"
         )
         panels.append(Panel(idle_t, title="[dim]○ LLAMA.CPP ENGINE [STANDBY / IDLE][/]", box=box.ROUNDED, style="dim"))
 
@@ -828,14 +829,7 @@ def render_dashboard(power_monitor=None):
     panels.append(_render_power_panel(power_snap, gen_tps=gen_tps))
 
     # 6. Footer
-    api_port = os.environ.get("TRASHCAN_PORT", "8080")
-    if llama_procs["server"]:
-        api_port = llama_procs["server"].get("router_port") or llama_procs["server"].get("port") or api_port
-    host_hint = os.environ.get("TRASHCAN_HOST", "0.0.0.0")
-    footer = Text(
-        f" [Ctrl+C] Exit Dashboard  │  Auto-Refreshing (1s)  │  Server: http://{host_hint}:{api_port} ",
-        style="dim white on grey19",
-    )
+    footer = Text(f" [Ctrl+C] Exit Dashboard  │  Auto-Refreshing (1s)  │  Server: http://{socket.gethostname()}:8080 ", style="dim white on grey19")
 
     return Group(header, t_sys, t_gpu, *panels, footer)
 

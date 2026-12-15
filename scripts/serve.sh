@@ -241,6 +241,8 @@ if [ ! -f "${PRESET_FILE}" ]; then
     exit 1
 fi
 
+# NOTE: presets are filtered to models that exist *at this moment*. Adding a GGUF
+# after the router is up requires a restart: serve.sh --stop && serve.sh --daemon.
 ACTIVE_INI=$(build_active_preset_ini "${PRESET_FILE}" | tail -n 1)
 # Re-run summary print cleanly without duplicating into variable
 build_active_preset_ini "${PRESET_FILE}" >/dev/null || exit 1

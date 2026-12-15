@@ -100,6 +100,11 @@ trash-ai alt-text --html screenshot.jpg
 
 ---
 
+## Gotchas
+
+* **Presets register at startup only.** `serve.sh` filters `~/.trashcan-models.ini` to the GGUFs that exist when it launches. Downloading a model afterwards does not make it available — restart the router (`~/serve.sh --stop && ~/serve.sh --daemon`).
+* **Missing model files are skipped silently.** The active preset file just omits them. `trash-ai doctor` is the way to see what is actually live.
+
 ## Documentation
 * [`docs/hardware-and-driver-setup.md`](docs/hardware-and-driver-setup.md): Step-by-step `amdgpu` GRUB/modprobe, Vulkan `RADV`, and Ivy Bridge `llama.cpp` manual setup.
 * [`docs/model-strategy.md`](docs/model-strategy.md): 3-Tier model selection strategy across Dual 3 GB VRAM and 64 GB DDR3 RAM.
